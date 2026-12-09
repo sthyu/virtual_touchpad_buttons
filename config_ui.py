@@ -1,7 +1,7 @@
 """
 Tkinter UI for configuring Virtual Touchpad Buttons on startup and on demand
 via a button, with detected touchpad & button measurements, interactive
-drag-to-resize on the diagram, lightweight non-lagging UI loop, and persistent
+drag-to-resize on the touchpad diagram, lightweight non-lagging UI loop, and persistent
 user configuration storage.
 """
 
@@ -17,6 +17,8 @@ from virtual_buttons import validate_settings
 SHIFT_MASK = 0x0001   # Tk event.state bit for Shift
 EDGE_TOLERANCE_PX = 8
 SNAP_DISTANCE_PX = 8
+DIAGRAM_BASE_WIDTH = 440
+DIAGRAM_BASE_HEIGHT = 144
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_config.json")
 
@@ -66,12 +68,21 @@ def load_saved_state():
     mw = data.get("MIDDLE_ZONE_WIDTH", config.MIDDLE_ZONE_WIDTH)
     rsw = data.get("RIGHT_SCROLL_WIDTH", getattr(config, "RIGHT_SCROLL_WIDTH", 1.2 / 20.5))
 
-    if "TOUCHPAD_WIDTH_CM" in data and "TOUCHPAD_HEIGHT_CM" in data:
-        config.set_touchpad_dimensions_cm(
-            data["TOUCHPAD_WIDTH_CM"],
-            data["TOUCHPAD_HEIGHT_CM"],
-            detected=bool(data.get("TOUCHPAD_SIZE_DETECTED", False)),
-        )
+    saved_w = data.get("TOUCHPAD_WIDTH_CM")
+    saved_h = data.get("TOUCHPAD_HEIGHT_CM")
+    saved_detected = bool(data.get("TOUCHPAD_SIZE_DETECTED", False))
+    if saved_w is not None and saved_h is not None:
+        if config.size_is_plausible(saved_w, saved_h):
+            config.set_touchpad_dimensions_cm(
+                saved_w, saved_h,
+                detected=saved_detected,
+            )
+        else:
+            # A previously saved size came from a wrong unit guess. Ignore it,
+            # and also ignore the zone widths saved against it (they were
+            # fractions of the wrong size); the cm-based defaults are used.
+            mw = None
+            rsw = None
 
     config.MIDDLE_ZONE_BEHAVIOR = mid_beh
     config.BLOCK_NON_VIRTUAL_CLICKS = bool(block)
@@ -93,13 +104,15 @@ class ConfigDialog(tk.Toplevel):
     interactive drag-to-resize on the touchpad diagram, and preselected saved options.
     """
 
-    def __init__(self, master, on_apply=None, initial_setup=False):
+    def __init__(self, master, on_apply=None, initial_setup=False, on_close=None):
         super().__init__(master)
         self.title("Virtual Touchpad Buttons — Configuration")
-        self.resizable(False, False)
+        self.resizable(True, True)
+        self.minsize(280, 260)
         self.attributes("-topmost", True)
 
         self._on_apply = on_apply
+        self._on_close = on_close
         self._initial_setup = initial_setup
         self.saved = False
 
@@ -127,8 +140,9 @@ class ConfigDialog(tk.Toplevel):
         self._snap_msg = ""
         self._snap_center_line = False
         self._redraw_scheduled = False
-        self._box_coords = (16, 14, 424, 154)
+        self._box_coords = (16, 12, DIAGRAM_BASE_WIDTH - 16, DIAGRAM_BASE_HEIGHT - 12)
         self._middle_radios = []
+        self._wrapped_widgets = []
 
         self.location_var.trace_add("write", lambda *_: self._on_option_change())
         self.mode_var.trace_add("write", lambda *_: self._on_option_change())
@@ -136,8 +150,49 @@ class ConfigDialog(tk.Toplevel):
 
         self._build_ui()
         self._sync_disabled_options()
+        self._fit_to_screen()
+        self._update_wrap_lengths(int(self._scroll_canvas.cget("width")))
         self._redraw_diagram()
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+    def _has_valid_size(self):
+        pad_w_cm = float(getattr(config, "TOUCHPAD_WIDTH_CM", 0.0))
+        pad_h_cm = float(getattr(config, "TOUCHPAD_HEIGHT_CM", 0.0))
+        detected = bool(getattr(config, "TOUCHPAD_SIZE_DETECTED", False))
+        if hasattr(config, "has_valid_touchpad_size"):
+            return config.has_valid_touchpad_size(pad_w_cm, pad_h_cm, detected=detected)
+        return detected and pad_w_cm >= 3.0 and pad_h_cm >= 3.0
+
+    def _update_wrap_lengths(self, available_w):
+        wrap = max(180, available_w - 48)
+        for widget in self._wrapped_widgets:
+            try:
+                widget.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
+
+    def _fit_to_screen(self):
+        self.update_idletasks()
+        max_w = max(300, self.winfo_screenwidth() - 48)
+        max_h = max(320, self.winfo_screenheight() - 64)
+
+        bbox = self._scroll_canvas.bbox("all")
+        content_w = bbox[2] if bbox else self.winfo_reqwidth()
+        content_h = bbox[3] if bbox else self.winfo_reqheight()
+
+        btn_h = self._btn_row.winfo_reqheight() + 18
+        # Reserve space for scrollbars when needed.
+        sb_pad = 24
+        canvas_w = min(max(260, content_w), max_w - sb_pad)
+        canvas_h = min(max(180, content_h), max(180, max_h - btn_h - sb_pad))
+
+        self._scroll_canvas.configure(width=canvas_w, height=canvas_h)
+        self.update_idletasks()
+        win_w = min(self.winfo_reqwidth(), max_w)
+        win_h = min(self.winfo_reqheight(), max_h)
+        pos_x = max(0, (self.winfo_screenwidth() - win_w) // 2)
+        pos_y = max(0, (self.winfo_screenheight() - win_h) // 2 - 8)
+        self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
     def _on_option_change(self):
         self._sync_disabled_options()
@@ -151,110 +206,154 @@ class ConfigDialog(tk.Toplevel):
             rb.configure(state=target_state)
 
     def _build_ui(self):
-        pad = {"padx": 12, "pady": 5}
-        container = ttk.Frame(self, padding=12)
-        container.pack(fill="both", expand=True)
+        pad = {"padx": 8, "pady": 3}
+        outer = ttk.Frame(self, padding=(8, 8, 8, 8))
+        outer.pack(fill="both", expand=True)
+
+        self._btn_row = ttk.Frame(outer)
+        self._btn_row.pack(side="bottom", fill="x", pady=(6, 0))
+
+        save_label = "Save & Start" if self._initial_setup else "Save & Apply"
+        ttk.Button(self._btn_row, text=save_label, command=self._on_save).pack(side="right", padx=(6, 0))
+        ttk.Button(self._btn_row, text="Cancel", command=self._on_cancel).pack(side="right")
+
+        scroll_host = ttk.Frame(outer)
+        scroll_host.pack(side="top", fill="both", expand=True)
+        scroll_host.rowconfigure(0, weight=1)
+        scroll_host.columnconfigure(0, weight=1)
+
+        self._scroll_canvas = tk.Canvas(scroll_host, highlightthickness=0)
+        v_scrollbar = ttk.Scrollbar(scroll_host, orient="vertical", command=self._scroll_canvas.yview)
+        h_scrollbar = ttk.Scrollbar(scroll_host, orient="horizontal", command=self._scroll_canvas.xview)
+        self._scroll_canvas.configure(
+            yscrollcommand=v_scrollbar.set,
+            xscrollcommand=h_scrollbar.set,
+        )
+
+        self._scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        v_scrollbar.grid(row=0, column=1, sticky="ns")
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
+
+        container = ttk.Frame(self._scroll_canvas, padding=(2, 2, 6, 2))
+        window_id = self._scroll_canvas.create_window((0, 0), window=container, anchor="nw")
+
+        def _on_container_configure(_event):
+            self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
+
+        def _on_canvas_configure(event):
+            bbox = self._scroll_canvas.bbox("all")
+            req_w = bbox[2] if bbox else event.width
+            self._scroll_canvas.itemconfigure(window_id, width=max(event.width, req_w))
+            self._update_wrap_lengths(event.width)
+            self._resize_diagram_to_width(event.width - 36)
+
+        def _on_mousewheel(event):
+            if not self.winfo_exists() or self.focus_get() is None:
+                return
+            if event.state & SHIFT_MASK:
+                self._scroll_canvas.xview_scroll(int(-1 * (event.delta / 120)), "units")
+            elif event.delta:
+                self._scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        container.bind("<Configure>", _on_container_configure)
+        self._scroll_canvas.bind("<Configure>", _on_canvas_configure)
+        self.bind("<MouseWheel>", _on_mousewheel, add="+")
 
         header = ttk.Label(
             container,
             text="Touchpad Configuration",
-            font=("Segoe UI", 12, "bold"),
+            font=("Segoe UI", 11, "bold"),
         )
-        header.pack(anchor="w", pady=(0, 6))
+        header.pack(anchor="w", pady=(0, 4))
 
         vis_frame = ttk.LabelFrame(
             container,
             text="Touchpad Diagram",
-            padding=8,
+            padding=6,
         )
         vis_frame.pack(fill="x", **pad)
 
         self.canvas = tk.Canvas(
             vis_frame,
-            width=440,
-            height=168,
+            width=DIAGRAM_BASE_WIDTH,
+            height=DIAGRAM_BASE_HEIGHT,
             bg="#1e2229",
             highlightthickness=1,
             highlightbackground="#4a5568",
             cursor="hand2",
         )
-        self.canvas.pack()
+        self.canvas.pack(fill="x")
         self.canvas.bind("<ButtonPress-1>", self._on_canvas_press)
         self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
         self.canvas.bind("<Motion>", self._on_canvas_motion)
 
         self.pad_size_label = ttk.Label(vis_frame, text="", font=("Segoe UI", 9, "bold"))
-        self.pad_size_label.pack(anchor="w", pady=(6, 0))
+        self._wrapped_widgets.append(self.pad_size_label)
+        if self._has_valid_size():
+            self.pad_size_label.pack(anchor="w", pady=(4, 0))
 
         self.btn_size_label = ttk.Label(vis_frame, text="", font=("Segoe UI", 9))
-        self.btn_size_label.pack(anchor="w", pady=(2, 0))
+        self.btn_size_label.pack(anchor="w", pady=(2 if not self._has_valid_size() else 1, 0))
+        self._wrapped_widgets.append(self.btn_size_label)
 
-        ttk.Checkbutton(
+        snap_cb = ttk.Checkbutton(
             vis_frame,
-            text="Snap: keep buttons symmertrical when possible",
+            text="Snap: keep buttons symmetrical when possible",
             variable=self.snap_var,
-        ).pack(anchor="w", pady=(6, 0))
+        )
+        snap_cb.pack(anchor="w", pady=(4, 0))
+        self._wrapped_widgets.append(snap_cb)
 
-        ttk.Label(
+        help_lbl = ttk.Label(
             vis_frame,
             text=(
-                "Drag the yellow line to change button height.\n"
-                "Drag a divider to resize.\n"
-                "When Middle Click button enabled, drag the middle button or Shift+drag its left/right edge to change middle button size."
+                "Drag the yellow line to change button height. Drag a divider to resize. "
+                "In Middle Click mode, drag middle zone or Shift+drag its edge to resize."
             ),
             font=("Segoe UI", 8),
             foreground="#4a5568",
             justify="left",
-        ).pack(anchor="w", pady=(4, 0))
+        )
+        help_lbl.pack(anchor="w", pady=(2, 0))
+        self._wrapped_widgets.append(help_lbl)
 
-        loc_frame = ttk.LabelFrame(container, text="1. Virtual Button Location", padding=8)
+        loc_frame = ttk.LabelFrame(container, text="1. Virtual Button Location", padding=6)
         loc_frame.pack(fill="x", **pad)
 
-        ttk.Radiobutton(
-            loc_frame,
-            text="Bottom of touchpad",
-            variable=self.location_var,
-            value="bottom",
-        ).pack(anchor="w", pady=1)
+        for text, val in (("Bottom of touchpad", "bottom"), ("Top of touchpad", "top")):
+            rb = ttk.Radiobutton(
+                loc_frame,
+                text=text,
+                variable=self.location_var,
+                value=val,
+            )
+            rb.pack(anchor="w")
+            self._wrapped_widgets.append(rb)
 
-        ttk.Radiobutton(
-            loc_frame,
-            text="Top of touchpad",
-            variable=self.location_var,
-            value="top",
-        ).pack(anchor="w", pady=1)
-
-        mode_frame = ttk.LabelFrame(container, text="2. Virtual Button Layout", padding=8)
+        mode_frame = ttk.LabelFrame(container, text="2. Virtual Button Layout", padding=6)
         mode_frame.pack(fill="x", **pad)
 
-        ttk.Radiobutton(
-            mode_frame,
-            text="Left and Right click + Right scroll bar",
-            variable=self.mode_var,
-            value="right_edge_scroll",
-        ).pack(anchor="w", pady=1)
+        for text, val in (
+            ("Left and Right click + Right scroll bar", "right_edge_scroll"),
+            ("Left and Right click only", "left_right"),
+            ("Left click, Middle click + Scroll wheel, and Right click", "left_middle_right"),
+        ):
+            rb = ttk.Radiobutton(
+                mode_frame,
+                text=text,
+                variable=self.mode_var,
+                value=val,
+            )
+            rb.pack(anchor="w")
+            self._wrapped_widgets.append(rb)
 
-        ttk.Radiobutton(
-            mode_frame,
-            text="Left and Right click only",
-            variable=self.mode_var,
-            value="left_right",
-        ).pack(anchor="w", pady=1)
-
-        ttk.Radiobutton(
-            mode_frame,
-            text="Left click, Middle click + Scroll wheel, and Right click",
-            variable=self.mode_var,
-            value="left_middle_right",
-        ).pack(anchor="w", pady=1)
-
-        scroll_frame = ttk.LabelFrame(container, text="Middle Click Behavior", padding=8)
+        scroll_frame = ttk.LabelFrame(container, text="Middle Click Behavior", padding=6)
         scroll_frame.pack(fill="x", **pad)
 
         self._middle_radios = []
         for text, val in (
-            ("Middle click + Scroll wheel)", "middle_click_and_scroll"),
+            ("Middle click + Scroll wheel", "middle_click_and_scroll"),
             ("Scroll wheel only", "scroll_wheel"),
             ("Middle click only", "middle_click"),
         ):
@@ -264,28 +363,31 @@ class ConfigDialog(tk.Toplevel):
                 variable=self.middle_behavior_var,
                 value=val,
             )
-            rb.pack(anchor="w", pady=1)
+            rb.pack(anchor="w")
             self._middle_radios.append(rb)
+            self._wrapped_widgets.append(rb)
 
         block_frame = ttk.LabelFrame(
             container,
             text="3. Use only Virtual buttons to click",
-            padding=8,
+            padding=6,
         )
         block_frame.pack(fill="x", **pad)
 
-        ttk.Checkbutton(
+        block_cb = ttk.Checkbutton(
             block_frame,
             text="Use only Virtual buttons to click (No other clicks will register)",
             variable=self.block_clicks_var,
-        ).pack(anchor="w", pady=1)
+        )
+        block_cb.pack(anchor="w")
+        self._wrapped_widgets.append(block_cb)
 
-        btn_row = ttk.Frame(container)
-        btn_row.pack(fill="x", pady=(8, 0))
-
-        save_label = "Save & Start" if self._initial_setup else "Save & Apply"
-        ttk.Button(btn_row, text=save_label, command=self._on_save).pack(side="right", padx=(6, 0))
-        ttk.Button(btn_row, text="Cancel", command=self._on_cancel).pack(side="right")
+    def _resize_diagram_to_width(self, target_w):
+        clamped_w = max(220, int(target_w))
+        clamped_h = max(96, int(round(DIAGRAM_BASE_HEIGHT * (clamped_w / DIAGRAM_BASE_WIDTH))))
+        if int(self.canvas.cget("width")) != clamped_w or int(self.canvas.cget("height")) != clamped_h:
+            self.canvas.configure(width=clamped_w, height=clamped_h)
+            self._schedule_redraw()
 
     def _schedule_redraw(self):
         if not self._redraw_scheduled:
@@ -544,20 +646,28 @@ class ConfigDialog(tk.Toplevel):
 
         w = int(c["width"])
         h = int(c["height"])
-        pad_x = 16
-        pad_y = 14
-        box_w = w - 2 * pad_x
-        box_h = h - 2 * pad_y
+        scale = min(w / DIAGRAM_BASE_WIDTH, h / DIAGRAM_BASE_HEIGHT)
+        pad_x = max(8, int(round(12 * scale)))
+        pad_y = max(8, int(round(12 * scale)))
+        box_w = max(40, w - 2 * pad_x)
+        box_h = max(40, h - 2 * pad_y)
         self._box_coords = (pad_x, pad_y, pad_x + box_w, pad_y + box_h)
+
+        border_w = max(1, int(round(2 * scale)))
+        zone_border_w = max(1, int(round(1 * scale)))
+        pad_font_size = max(7, min(13, int(round(8 * scale))))
+        btn_font_size = max(7, min(13, int(round(8 * scale))))
+        mid_font_size = max(6, min(12, int(round(7 * scale))))
 
         c.create_rectangle(
             pad_x, pad_y, pad_x + box_w, pad_y + box_h,
-            fill="#2d3748", outline="#a0aec0", width=2,
+            fill="#2d3748", outline="#a0aec0", width=border_w,
         )
 
         pad_w_cm = float(getattr(config, "TOUCHPAD_WIDTH_CM", 20.5))
         pad_h_cm = float(getattr(config, "TOUCHPAD_HEIGHT_CM", 12.5))
         detected = bool(getattr(config, "TOUCHPAD_SIZE_DETECTED", False))
+        show_cm = self._has_valid_size()
 
         zones = self._compute_zones_preview()
         mode = self.mode_var.get()
@@ -568,97 +678,138 @@ class ConfigDialog(tk.Toplevel):
         zy1 = pad_y + ref_z[3] * box_h
 
         pointer_y = zy1 + (pad_y + box_h - zy1) / 2 if loc == "top" else pad_y + (zy0 - pad_y) / 2
-        c.create_text(
-            pad_x + box_w / 2, pointer_y,
-            text=f"Touchpad Area ({pad_w_cm:.1f} cm × {pad_h_cm:.1f} cm)",
-            fill="#cbd5e0", font=("Segoe UI", 9),
-        )
+        if show_cm:
+            c.create_text(
+                pad_x + box_w / 2, pointer_y,
+                text=f"Touchpad ({pad_w_cm:.1f} × {pad_h_cm:.1f} cm)",
+                fill="#cbd5e0", font=("Segoe UI", pad_font_size),
+            )
+        else:
+            c.create_text(
+                pad_x + box_w / 2, pointer_y,
+                text="Touchpad",
+                fill="#cbd5e0", font=("Segoe UI", pad_font_size),
+            )
 
         lx0, lx1, ly0, ly1 = zones["left"]
-        left_cm = (lx1 - lx0) * pad_w_cm
-        btn_h_cm = (ly1 - ly0) * pad_h_cm
+        left_frac = lx1 - lx0
+        btn_h_frac = ly1 - ly0
+        left_cm = left_frac * pad_w_cm
+        btn_h_cm = btn_h_frac * pad_h_cm
         c.create_rectangle(
             pad_x + lx0 * box_w, pad_y + ly0 * box_h,
             pad_x + lx1 * box_w, pad_y + ly1 * box_h,
-            fill="#2b6cb0", outline="#90cdf4", width=1,
+            fill="#2b6cb0", outline="#90cdf4", width=zone_border_w,
         )
+        left_tag = f"{left_cm:.1f}cm" if show_cm else f"{left_frac * 100:.0f}%"
         c.create_text(
             pad_x + ((lx0 + lx1) / 2) * box_w,
             pad_y + ((ly0 + ly1) / 2) * box_h,
-            text=f"LEFT ({left_cm:.1f}cm)", fill="white", font=("Segoe UI", 8, "bold"),
+            text=f"LEFT ({left_tag})", fill="white", font=("Segoe UI", btn_font_size, "bold"),
         )
 
         mid_text = ""
         if mode == "left_middle_right":
             mx0, mx1, my0, my1 = zones["middle"]
-            mid_cm = (mx1 - mx0) * pad_w_cm
+            mid_frac = mx1 - mx0
+            mid_h_frac = my1 - my0
+            mid_cm = mid_frac * pad_w_cm
+            mid_h_cm = mid_h_frac * pad_h_cm
             c.create_rectangle(
                 pad_x + mx0 * box_w, pad_y + my0 * box_h,
                 pad_x + mx1 * box_w, pad_y + my1 * box_h,
-                fill="#d69e2e", outline="#fefcbf", width=1,
+                fill="#d69e2e", outline="#fefcbf", width=zone_border_w,
             )
+            mid_tag = f"{mid_cm:.1f}cm" if show_cm else f"{mid_frac * 100:.0f}%"
             c.create_text(
                 pad_x + ((mx0 + mx1) / 2) * box_w,
                 pad_y + ((my0 + my1) / 2) * box_h,
-                text=f"MID ({mid_cm:.1f}cm)", fill="#1a202c", font=("Segoe UI", 7, "bold"),
+                text=f"MID ({mid_tag})", fill="#1a202c", font=("Segoe UI", mid_font_size, "bold"),
             )
-            mid_text = f" | Middle: {mid_cm:.2f} × {btn_h_cm:.2f} cm"
+            if show_cm:
+                mid_text = f" | Middle: {mid_cm:.2f} × {btn_h_cm:.2f} cm"
+            else:
+                mid_text = f" | Middle: {mid_frac * 100:.1f}% × {mid_h_frac * 100:.1f}%"
 
         rx0, rx1, ry0, ry1 = zones["right"]
-        right_cm = (rx1 - rx0) * pad_w_cm
+        right_frac = rx1 - rx0
+        right_cm = right_frac * pad_w_cm
         c.create_rectangle(
             pad_x + rx0 * box_w, pad_y + ry0 * box_h,
             pad_x + rx1 * box_w, pad_y + ry1 * box_h,
-            fill="#2f855a", outline="#9ae6b4", width=1,
+            fill="#2f855a", outline="#9ae6b4", width=zone_border_w,
         )
+        right_tag = f"{right_cm:.1f}cm" if show_cm else f"{right_frac * 100:.0f}%"
         c.create_text(
             pad_x + ((rx0 + rx1) / 2) * box_w,
             pad_y + ((ry0 + ry1) / 2) * box_h,
-            text=f"RIGHT ({right_cm:.1f}cm)", fill="white", font=("Segoe UI", 8, "bold"),
+            text=f"RIGHT ({right_tag})", fill="white", font=("Segoe UI", btn_font_size, "bold"),
         )
 
         scroll_text = ""
         if mode == "right_edge_scroll":
             sx0, sx1, sy0, sy1 = zones["right_scroll"]
-            sw_cm = (sx1 - sx0) * pad_w_cm
-            sh_cm = (sy1 - sy0) * pad_h_cm
+            sw_frac = sx1 - sx0
+            sh_frac = sy1 - sy0
+            sw_cm = sw_frac * pad_w_cm
+            sh_cm = sh_frac * pad_h_cm
             c.create_rectangle(
                 pad_x + sx0 * box_w, pad_y + sy0 * box_h,
                 pad_x + sx1 * box_w, pad_y + sy1 * box_h,
-                fill="#4a5568", outline="#e2e8f0", width=1,
+                fill="#4a5568", outline="#e2e8f0", width=zone_border_w,
             )
             c.create_text(
                 pad_x + ((sx0 + sx1) / 2) * box_w,
                 pad_y + ((sy0 + sy1) / 2) * box_h,
-                text="SCROLL", fill="#f7fafc", font=("Segoe UI", 7, "bold"),
+                text="SCROLL", fill="#f7fafc", font=("Segoe UI", mid_font_size, "bold"),
             )
-            scroll_text = f" | Right Scroll: {sw_cm:.2f} × {sh_cm:.2f} cm"
+            if show_cm:
+                scroll_text = f" | Right Scroll: {sw_cm:.2f} × {sh_cm:.2f} cm"
+            else:
+                scroll_text = f" | Right Scroll: {sw_frac * 100:.1f}% × {sh_frac * 100:.1f}%"
 
         if self._snap_center_line:
             cx = pad_x + box_w / 2
-            c.create_line(cx, pad_y, cx, pad_y + box_h, fill="#68d391", width=1, dash=(3, 3))
+            c.create_line(cx, pad_y, cx, pad_y + box_h, fill="#68d391", width=zone_border_w, dash=(3, 3))
         if self._snap_msg:
             c.create_text(
-                pad_x + box_w / 2, 7,
-                text=self._snap_msg, fill="#68d391", font=("Segoe UI", 8, "bold"),
+                pad_x + box_w / 2, max(6, pad_y // 2),
+                text=self._snap_msg, fill="#68d391", font=("Segoe UI", pad_font_size, "bold"),
             )
 
         handle_y = zy1 if loc == "top" else zy0
         c.create_line(
             pad_x, handle_y, pad_x + box_w, handle_y,
-            fill="#f6e05e", width=2, dash=(4, 2),
+            fill="#f6e05e", width=border_w, dash=(4, 2),
         )
 
-        src_label = "Detected via HID" if detected else "Fallback default size"
-        self.pad_size_label.config(
-            text=f"Touchpad Size: {pad_w_cm:.2f} cm W × {pad_h_cm:.2f} cm H ({src_label})"
-        )
-        self.btn_size_label.config(
-            text=(
-                f"Button Size: Left {left_cm:.2f} cm | Right {right_cm:.2f} cm"
-                f"{mid_text}{scroll_text} | Height {btn_h_cm:.2f} cm"
+        if show_cm:
+            src_label = "Detected via HID" if detected else "Fallback default size"
+            if not self.pad_size_label.winfo_manager():
+                self.pad_size_label.pack(anchor="w", pady=(4, 0), before=self.btn_size_label)
+            self.pad_size_label.config(
+                text=f"Touchpad Size: {pad_w_cm:.2f} cm W × {pad_h_cm:.2f} cm H ({src_label})"
             )
-        )
+            self.btn_size_label.config(
+                text=(
+                    f"Button Size: Left {left_cm:.2f} cm | Right {right_cm:.2f} cm"
+                    f"{mid_text}{scroll_text} | Height {btn_h_cm:.2f} cm"
+                )
+            )
+        else:
+            if self.pad_size_label.winfo_manager():
+                self.pad_size_label.pack_forget()
+            self.btn_size_label.config(
+                text=(
+                    f"Button Size: Left {left_frac * 100:.1f}% | Right {right_frac * 100:.1f}%"
+                    f"{mid_text}{scroll_text} | Height {btn_h_frac * 100:.1f}%"
+                )
+            )
+
+    def _finish_close(self):
+        if callable(self._on_close):
+            self._on_close(self)
+        self.destroy()
 
     def _on_save(self):
         loc = self.location_var.get()
@@ -690,11 +841,11 @@ class ConfigDialog(tk.Toplevel):
         if callable(self._on_apply):
             self._on_apply()
 
-        self.destroy()
+        self._finish_close()
 
     def _on_cancel(self):
         self.saved = False
-        self.destroy()
+        self._finish_close()
 
 
 def prompt_initial_config():
@@ -777,10 +928,15 @@ class ConfigButtonController:
         root.after(250, _poll_stop)
         root.mainloop()
 
+    def _on_dialog_closed(self, dialog):
+        if self._dialog is dialog:
+            self._dialog = None
+
     def _show_dialog(self):
         if self._root is None:
             return
         if self._dialog is not None and self._dialog.winfo_exists():
+            self._dialog._redraw_diagram()
             self._dialog.lift()
             self._dialog.focus_force()
             return
@@ -789,4 +945,5 @@ class ConfigButtonController:
             self._root,
             on_apply=self._on_config_changed,
             initial_setup=False,
+            on_close=self._on_dialog_closed,
         )

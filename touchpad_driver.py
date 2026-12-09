@@ -53,6 +53,11 @@ HID_USAGE_DIGITIZER_CONTACT_ID = 0x51
 HID_USAGE_DIGITIZER_CONTACT_COUNT = 0x54
 HID_USAGE_DIGITIZER_TOUCHPAD = 0x05
 
+HID_UNIT_NONE = 0x00
+HID_UNIT_SI_LINEAR_CM = 0x01
+HID_UNIT_ENGLISH_LINEAR_INCH = 0x03
+CM_PER_INCH = 2.54
+
 INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -443,6 +448,31 @@ def _unit_exponent_to_scale(units_exp):
     return 10.0 ** exp
 
 
+def _declared_axis_value(physical_min, physical_max, units, units_exp):
+    """
+    Physical span of one axis in the device's DECLARED unit, with the HID unit
+    exponent applied. Returns (value, cm_per_unit_declared, unit_name) or None.
+
+    HID 'Unit' layout: low nibble = unit system (1 = SI linear -> cm,
+    3 = English linear -> inch), next nibble = length exponent.
+    """
+    p_span = abs(int(physical_max) - int(physical_min))
+    if p_span <= 0:
+        return None
+
+    system = int(units) & 0x0F
+    if system == HID_UNIT_SI_LINEAR_CM:
+        cm_per_unit, name = 1.0, "cm"
+    elif system == HID_UNIT_ENGLISH_LINEAR_INCH:
+        cm_per_unit, name = CM_PER_INCH, "inch"
+    else:
+        # Unspecified / unusual unit: assume cm; the plausibility check in
+        # config.resolve_touchpad_size_cm tries other units if that is wrong.
+        cm_per_unit, name = 1.0, f"unspecified(0x{int(units) & 0xFFFFFFFF:X})"
+
+    return p_span * _unit_exponent_to_scale(units_exp), cm_per_unit, name
+
+
 class WindowsMouse:
     _BUTTON_FLAGS = {
         ("left", True): MOUSEEVENTF_LEFTDOWN,
@@ -743,8 +773,8 @@ class TouchpadDriver:
 
         slots = {}
         contact_count_link = None
-        detected_w_cm = None
-        detected_h_cm = None
+        raw_w = None  # first X axis found: (value, cm_per_unit, unit_name, info)
+        raw_h = None
 
         for cap in value_caps[:actual_count.value]:
             if cap.IsRange or not cap.IsAbsolute:
@@ -769,19 +799,27 @@ class TouchpadDriver:
                     slot["has_x"] = True
                     slot["x_min"] = int(cap.LogicalMin)
                     slot["x_max"] = int(cap.LogicalMax)
-                    p_span = abs(int(cap.PhysicalMax) - int(cap.PhysicalMin))
-                    if p_span > 0:
-                        scale = _unit_exponent_to_scale(cap.UnitsExp)
-                        detected_w_cm = p_span * scale
+                    axis = _declared_axis_value(
+                        cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp
+                    )
+                    if axis is not None and raw_w is None:
+                        raw_w = axis + (
+                            f"phys={cap.PhysicalMin}..{cap.PhysicalMax} "
+                            f"units=0x{int(cap.Units):X} exp={int(cap.UnitsExp) & 0xF}",
+                        )
 
                 elif usage == HID_USAGE_GENERIC_Y:
                     slot["has_y"] = True
                     slot["y_min"] = int(cap.LogicalMin)
                     slot["y_max"] = int(cap.LogicalMax)
-                    p_span = abs(int(cap.PhysicalMax) - int(cap.PhysicalMin))
-                    if p_span > 0:
-                        scale = _unit_exponent_to_scale(cap.UnitsExp)
-                        detected_h_cm = p_span * scale
+                    axis = _declared_axis_value(
+                        cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp
+                    )
+                    if axis is not None and raw_h is None:
+                        raw_h = axis + (
+                            f"phys={cap.PhysicalMin}..{cap.PhysicalMax} "
+                            f"units=0x{int(cap.Units):X} exp={int(cap.UnitsExp) & 0xF}",
+                        )
 
             elif page == HID_USAGE_PAGE_DIGITIZER:
                 if usage == HID_USAGE_DIGITIZER_CONTACT_ID:
@@ -789,9 +827,32 @@ class TouchpadDriver:
                 elif usage == HID_USAGE_DIGITIZER_CONTACT_COUNT:
                     contact_count_link = link
 
-        if detected_w_cm and detected_h_cm and 2.0 <= detected_w_cm <= 60.0 and 2.0 <= detected_h_cm <= 60.0:
-            config.set_touchpad_dimensions_cm(detected_w_cm, detected_h_cm, detected=True)
+        override = getattr(config, "TOUCHPAD_SIZE_OVERRIDE_CM", None)
+        if override:
+            config.set_touchpad_dimensions_cm(override[0], override[1], detected=True)
             save_saved_state()
+        elif raw_w is not None and raw_h is not None:
+            resolved = config.resolve_touchpad_size_cm(
+                raw_w[0], raw_h[0], declared_cm_per_unit=raw_w[1]
+            )
+            if config.DEBUG:
+                print(
+                    f"Touchpad size raw: X[{raw_w[3]}] Y[{raw_h[3]}] "
+                    f"declared as {raw_w[2]} -> "
+                    f"{raw_w[0] * raw_w[1]:.2f} x {raw_h[0] * raw_h[1]:.2f} cm"
+                )
+            if resolved is not None:
+                width_cm, height_cm, how = resolved
+                if config.DEBUG and how != "declared unit":
+                    print(f"Declared unit gave an implausible size; using {how} instead.")
+                config.set_touchpad_dimensions_cm(width_cm, height_cm, detected=True)
+                save_saved_state()
+            else:
+                print(
+                    "Could not determine a plausible touchpad size from the device "
+                    f"(raw {raw_w[0]:.2f} x {raw_h[0]:.2f}). Using the fallback size; "
+                    "set TOUCHPAD_SIZE_OVERRIDE_CM in config.py to fix it manually."
+                )
 
         button_count = caps.NumberInputButtonCaps
 

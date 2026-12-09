@@ -24,6 +24,7 @@ MIDDLE_ZONE_BEHAVIOR = "middle_click_and_scroll"
 TOUCHPAD_WIDTH_CM = 20.5
 TOUCHPAD_HEIGHT_CM = 12.5
 TOUCHPAD_SIZE_DETECTED = False
+MIN_TOUCHPAD_SIZE_CM = 3.0
 
 # Target middle zone width and right-edge scroll bar width in cm
 MIDDLE_ZONE_WIDTH_CM = 1.0
@@ -95,11 +96,89 @@ SCROLL_WHEEL_ZONE = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Touchpad size sanity checks / unit resolution
+# ---------------------------------------------------------------------------
+# Some touchpads report their physical size in inches, some in cm, some in mm,
+# and some label one unit while using another. The declared unit is trusted
+# only if it gives a believable touchpad; otherwise the other units are tried.
+PLAUSIBLE_PAD_WIDTH_CM = (6.0, 30.0)
+PLAUSIBLE_PAD_HEIGHT_CM = (4.0, 20.0)
+PLAUSIBLE_PAD_ASPECT = (1.0, 2.6)
+
+# Optional manual override (width_cm, height_cm), e.g. (10.2, 6.6). Wins over
+# detection. Leave as None to auto-detect.
+TOUCHPAD_SIZE_OVERRIDE_CM = None
+
+
+def has_valid_touchpad_size(width_cm=None, height_cm=None, detected=None):
+    """Return True only when a size was detected and is at least 3cm x 3cm."""
+    is_detected = TOUCHPAD_SIZE_DETECTED if detected is None else bool(detected)
+    if not is_detected:
+        return False
+
+    w_val = TOUCHPAD_WIDTH_CM if width_cm is None else width_cm
+    h_val = TOUCHPAD_HEIGHT_CM if height_cm is None else height_cm
+    min_size = float(globals().get("MIN_TOUCHPAD_SIZE_CM", 3.0))
+
+    try:
+        w = float(w_val)
+        h = float(h_val)
+    except (TypeError, ValueError):
+        return False
+
+    return w >= min_size and h >= min_size
+
+
+def size_is_plausible(width_cm, height_cm):
+    try:
+        w = float(width_cm)
+        h = float(height_cm)
+    except (TypeError, ValueError):
+        return False
+    if h <= 0:
+        return False
+    return (
+        PLAUSIBLE_PAD_WIDTH_CM[0] <= w <= PLAUSIBLE_PAD_WIDTH_CM[1]
+        and PLAUSIBLE_PAD_HEIGHT_CM[0] <= h <= PLAUSIBLE_PAD_HEIGHT_CM[1]
+        and PLAUSIBLE_PAD_ASPECT[0] <= w / h <= PLAUSIBLE_PAD_ASPECT[1]
+    )
+
+
+def resolve_touchpad_size_cm(width_value, height_value, declared_cm_per_unit=1.0):
+    """
+    width_value / height_value: physical span already multiplied by the HID unit
+    exponent, but still in the device's own (declared) unit.
+    declared_cm_per_unit: 1.0 if the device says centimeters, 2.54 for inches.
+
+    Returns (width_cm, height_cm, description) or None if no unit gives a
+    plausible touchpad.
+    """
+    candidates = [("declared unit", declared_cm_per_unit)]
+    for label, factor in (
+        ("inches", 2.54),
+        ("centimeters", 1.0),
+        ("millimeters", 0.1),
+        ("1/100 inch", 0.0254),
+        ("decimeters", 10.0),
+    ):
+        if all(abs(factor - f) > 1e-9 for _l, f in candidates):
+            candidates.append((label, factor))
+
+    for label, factor in candidates:
+        w = width_value * factor
+        h = height_value * factor
+        if size_is_plausible(w, h):
+            return round(w, 2), round(h, 2), label
+    return None
+
+
 def set_touchpad_dimensions_cm(width_cm, height_cm, detected=True):
     """Store detected physical touchpad dimensions in cm and refresh layout."""
     global TOUCHPAD_WIDTH_CM, TOUCHPAD_HEIGHT_CM, TOUCHPAD_SIZE_DETECTED
     global MIDDLE_ZONE_WIDTH, RIGHT_SCROLL_WIDTH
 
+    old_w = TOUCHPAD_WIDTH_CM
     w = float(width_cm)
     h = float(height_cm)
     if w > 0:
@@ -107,6 +186,16 @@ def set_touchpad_dimensions_cm(width_cm, height_cm, detected=True):
     if h > 0:
         TOUCHPAD_HEIGHT_CM = round(h, 2)
     TOUCHPAD_SIZE_DETECTED = bool(detected)
+
+    # Widths the user chose are stored as a fraction of the pad. When the pad
+    # width changes (e.g. a wrong size is corrected), keep the same physical
+    # width in cm instead of the same fraction.
+    if old_w > 0 and TOUCHPAD_WIDTH_CM > 0 and abs(old_w - TOUCHPAD_WIDTH_CM) > 1e-6:
+        ratio = old_w / TOUCHPAD_WIDTH_CM
+        if MIDDLE_ZONE_WIDTH_USER_SET:
+            MIDDLE_ZONE_WIDTH = min(0.40, max(0.02, MIDDLE_ZONE_WIDTH * ratio))
+        if RIGHT_SCROLL_WIDTH_USER_SET:
+            RIGHT_SCROLL_WIDTH = min(0.30, max(0.03, RIGHT_SCROLL_WIDTH * ratio))
 
     if not MIDDLE_ZONE_WIDTH_USER_SET:
         MIDDLE_ZONE_WIDTH = min(0.40, max(0.02, MIDDLE_ZONE_WIDTH_CM / TOUCHPAD_WIDTH_CM))
